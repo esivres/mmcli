@@ -20,12 +20,33 @@ type Context struct {
 	LoginID     string `json:"login_id"`
 	DefaultTeam string `json:"default_team,omitempty"`
 	// Auth is AuthToken for personal access token contexts (bot accounts
-	// cannot log in with a password); empty means login_id/password.
+	// cannot log in with a password) or AuthOAuth for OAuth 2.0 contexts
+	// (login --sso); empty means login_id/password.
 	Auth string `json:"auth,omitempty"`
+	// OAuth holds the app registration for an AuthOAuth context.
+	OAuth *OAuth `json:"oauth,omitempty"`
+}
+
+// OAuth is the non-secret part of the OAuth 2.0 app registration used by an
+// AuthOAuth context. The client secret (if any) and the tokens live in the
+// keyring (see internal/secrets).
+type OAuth struct {
+	ClientID string `json:"client_id"`
+	// Port is the loopback port the redirect URI was registered with. The
+	// server requires an exact redirect_uri match, so a stored registration
+	// only works while mmcli can bind the same port again.
+	Port int `json:"port,omitempty"`
+	// Dynamic is true when the registration was created via dynamic client
+	// registration (login --sso without --client-id); such a registration
+	// can be transparently re-created for a different port.
+	Dynamic bool `json:"dynamic,omitempty"`
 }
 
 // AuthToken marks a context authenticated by a personal access token.
 const AuthToken = "token"
+
+// AuthOAuth marks a context authenticated via OAuth 2.0 (login --sso).
+const AuthOAuth = "oauth"
 
 // Config is the on-disk document. The file path is kept separately and is not
 // serialized.

@@ -7,8 +7,9 @@ session-токен) хранятся в системном keyring (Secret Servi
 ## Установка
 
 ```sh
-brew tap esivres/mmcli https://github.com/esivres/mmcli
-brew install --cask esivres/mmcli/mmcli
+brew tap esivres/tap
+brew trust esivres/tap   # Homebrew 7+: third-party taps must be trusted once
+brew install --cask esivres/tap/mmcli
 ```
 
 На Linux имя `mmcli` занято ModemManager (`/usr/bin/mmcli`): в скриптах
@@ -21,7 +22,7 @@ go build -o mmcli ./cmd/mmcli
 ```
 
 Релиз: пуш тега `v*` — GoReleaser собирает бинарники и обновляет
-`Casks/mmcli.rb`.
+cask в `esivres/homebrew-tap` (нужен секрет `TAP_GITHUB_TOKEN`).
 
 ## Аутентификация
 
@@ -41,6 +42,51 @@ printf '%s' "$PASSWORD" | mmcli login \
 
 Источник пароля при login (по приоритету): `--password` → `--password-stdin`
 → `$MMCLI_PASSWORD` → строка из stdin.
+
+### Вход через SSO (login --sso)
+
+Для серверов, где парольный вход отключён (только SSO): OAuth 2.0
+authorization code flow с PKCE и loopback-redirect против встроенного
+OAuth-провайдера Mattermost. mmcli поднимает `http://127.0.0.1:<port>/callback`,
+открывает браузер, пользователь логинится (SSO) и подтверждает доступ;
+токены сохраняются в keyring.
+
+```sh
+mmcli login --sso --context work --url https://mm.example.com --team myteam
+```
+
+Требования к серверу: включён «Enable OAuth 2.0 Service Provider» (System
+Console → Integrations → Integration Management). Регистрация приложения:
+либо dynamic client registration (по умолчанию; на сервере должен быть
+включён «Enable dynamic client registration»), либо приложение, зарегистрированное
+админом (Integrations → OAuth 2.0 Applications) с callback
+`http://127.0.0.1:<port>/callback`: тогда передаётся `--client-id`. Ручное
+приложение может быть public (без секрета: только PKCE, refresh token не
+выдаётся) или confidential — тогда нужен его client secret. Секрет в argv
+виден в `ps` и истории shell, поэтому предпочтительны `--client-secret-stdin`
+(первая строка stdin) или `$MMCLI_CLIENT_SECRET`; приоритет — флаг, stdin,
+переменная окружения.
+
+Детали:
+
+- Регистрация привязана к порту redirect URI (сервер сравнивает точное
+  совпадение). mmcli переиспользует сохранённый порт, повторные логины обычно
+  не требуют нового согласия. `--port N` принудительно задаёт порт
+  (например, если регистрация ручная и порт занят).
+- DCR и confidential-приложения (ручная регистрация с секретом) получают
+  refresh token; истёкший access token обновляется прозрачно при первом 401
+  (с ротацией refresh token). Отозванный refresh token — окончательная
+  ошибка, а не повод переподключаться. Public-клиент без секрета refresh
+  token не получает: после истечения access token нужен повторный `login --sso`.
+- `--no-browser` не открывает браузер, а только печатает URL (удобно по SSH).
+  Loopback-callback должен доходить до машины пользователя, а не до сервера,
+  поэтому пробросьте порт: `ssh -L 8315:127.0.0.1:8315 user@host`, затем
+  `--no-browser --port 8315` (тот же порт, что в регистрации).
+  `--timeout` задаёт время ожидания (по умолчанию 5 минут).
+- Контекст с `auth: "oauth"`; client_id хранится в config.json, секрет и
+  токены — в keyring. `mmcli logout` очищает токены (access и refresh) и
+  пароль, но оставляет регистрацию приложения (client_id, порт, секрет),
+  чтобы следующий `login --sso` переиспользовал её без нового согласия.
 
 ### Bot account
 
@@ -68,7 +114,7 @@ printf '%s' "$BOT_TOKEN" | mmcli login \
 mmcli context list
 mmcli context current
 mmcli context use work
-mmcli logout --context work   # стирает токен и пароль из keyring
+mmcli logout --context work   # стирает токены сессии и пароль, OAuth-регистрацию оставляет
 ```
 
 ## Чтение
@@ -165,8 +211,8 @@ mmcli stream --context work --context bot --mention --dm
 номера). Обрыв определяется и по отсутствию ответа на ping; после успешного
 возобновления без пропущенных событий `connected` выходит через ~2 с.
 При сильной задержке сети `gap` может прийти
-уже после `connected`. Отклонённый самим Mattermost токен или логин —
-окончательный отказ: если отклонена первая же попытка, `stream` сразу
+уже после `connected`. Отклонённый самим Mattermost токен, логин или OAuth
+refresh — окончательный отказ: если отклонена первая же попытка, `stream` сразу
 завершается с ошибкой; иначе печатает `failed` и завершается с ненулевым
 кодом, когда не осталось живых контекстов.
 

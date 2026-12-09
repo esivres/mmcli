@@ -304,7 +304,9 @@ func (s *streamSource) run(ctx context.Context, sightings chan<- sighting) {
 		if ctx.Err() != nil {
 			return
 		}
-		if mm.IsUnauthorized(err) {
+		// A rejected token/login or a rejected OAuth refresh token is final;
+		// retrying a revoked refresh token would print "disconnected" forever.
+		if mm.IsAuthRejected(err) {
 			select {
 			case sightings <- sighting{context: s.name, fatal: err, neverConnected: attempt == 0}:
 			case <-ctx.Done():

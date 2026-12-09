@@ -19,6 +19,16 @@ import (
 // cmdLogin stores a context, persists the password (or access token) in the
 // keyring, and logs in.
 func cmdLogin(d deps, args []string) error {
+	// login --sso uses its own flag set (browser flow); route before parsing
+	// so sso-only flags (--timeout, --port, ...) are accepted.
+	if hasFlag(args, "sso") {
+		for _, f := range []string{"login-id", "password", "password-stdin", "token-stdin"} {
+			if hasFlag(args, f) {
+				return fmt.Errorf("--sso cannot be combined with --%s", f)
+			}
+		}
+		return cmdLoginSSO(d, args)
+	}
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	fs.SetOutput(d.stderr)
 	name := fs.String("context", "default", "context name")
@@ -88,6 +98,17 @@ func cmdLogin(d deps, args []string) error {
 		"login":   *loginID,
 		"current": cfg.CurrentName == *name,
 	}, *pretty)
+}
+
+// hasFlag reports whether args contains a -name/--name flag (any form).
+func hasFlag(args []string, name string) bool {
+	short, long := "-"+name, "--"+name
+	for _, a := range args {
+		if a == short || a == long || strings.HasPrefix(a, short+"=") || strings.HasPrefix(a, long+"=") {
+			return true
+		}
+	}
+	return false
 }
 
 // loginWithToken validates a personal access token and stores a token context.
@@ -171,7 +192,11 @@ func readPassword(d deps, flagVal string, fromStdin bool) (string, error) {
 	return "", fmt.Errorf("no password provided (use --password-stdin or $MMCLI_PASSWORD)")
 }
 
-// cmdLogout drops the cached token and stored password for a context.
+// cmdLogout drops the session credentials (cached token, refresh token, and
+// password) for a context. The OAuth app registration is kept: the client id,
+// port and secret are registration config, not a session credential, and
+// reusing them is what lets the next login skip a new consent screen and a new
+// app on the server.
 func cmdLogout(d deps, args []string) error {
 	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
 	fs.SetOutput(d.stderr)
@@ -201,6 +226,12 @@ func cmdLogout(d deps, args []string) error {
 	if err := d.store.Delete(secrets.PasswordKey(ctxName)); err != nil {
 		return err
 	}
+	if err := d.store.Delete(secrets.RefreshKey(ctxName)); err != nil {
+		return err
+	}
+	// oauth-secret is registration config (it identifies the OAuth app), not
+	// a session credential; deleting it would break the next login's code
+	// exchange with the still-stored client_id.
 	return output.Emit(d.stdout, map[string]any{"status": "ok", "context": ctxName, "cleared": true}, *pretty)
 }
 

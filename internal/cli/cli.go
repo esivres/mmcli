@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,6 +22,7 @@ const usage = `mmcli — console Mattermost client
 Usage:
   mmcli login   --url URL --login-id ID [--context NAME] [--team TEAM] [--password-stdin] [--use]
   mmcli login   --url URL --token-stdin [--context NAME] [--team TEAM] [--use]
+  mmcli login   --sso --url URL [--context NAME] [--team TEAM] [--client-id ID] [--client-secret-stdin] [--port N] [--no-browser] [--use]
   mmcli logout  [--context NAME]
   mmcli context list | use NAME | current
   mmcli get     <link|post_id> [--thread] [common]
@@ -56,6 +59,20 @@ Notes:
 login password sources (first non-empty wins):
   --password VALUE (insecure; visible in ps), --password-stdin (first stdin line),
   $MMCLI_PASSWORD, then a line read from stdin.
+  login --sso runs an OAuth 2.0 flow (PKCE, loopback redirect): opens the
+  browser, the user logs in (SSO) and approves, mmcli stores the tokens.
+  Needs "Enable OAuth 2.0 Service Provider" on the server (System Console ->
+  Integrations); the app registers itself via dynamic client registration
+  unless --client-id is given. Registration binds the loopback redirect port;
+  mmcli reuses the stored port, so re-logins usually need no new approval.
+  Dynamic registration creates a confidential client, which gets a refresh
+  token and recovers from expired access tokens transparently. A manual app
+  (--client-id) may be public (no secret: PKCE only, no refresh token) or
+  confidential; then the token exchange needs its secret:
+  --client-secret-stdin (first stdin line), --client-secret VALUE (visible in
+  ps), or $MMCLI_CLIENT_SECRET, in that priority. logout clears tokens and
+  the password but keeps the registration (client id/port/secret), so the
+  next login reuses it.
   post @user sends a direct message; --team does not apply there. --file
   attaches up to 10 local files (checked before any upload); the message may
   then be empty. Flags go before "--". If an upload fails midway, files
@@ -69,10 +86,10 @@ login password sources (first non-empty wins):
   keep arrival order. Status lines:
   {"event":"connected"|"disconnected"|"gap","context","detail"}; a gap means
   events were lost (no resume, or skipped sequence numbers); on a slow
-  network a gap may follow connected. A token or login rejected by
-  Mattermost is final: on the first attempt stream exits with an error;
-  later it prints {"event":"failed",...} and exits non-zero once no context
-  is left.
+  network a gap may follow connected. A token, login or OAuth refresh
+  rejected by Mattermost is final: on the first attempt stream exits with an
+  error; later it prints {"event":"failed",...} and exits non-zero once no
+  context is left.
   Posts list attachments in "files" ({"id","name","mime","size"}). file search
   matches names, and contents where the server extracts them. file get saves
   to ~/.cache/mmcli/files/<id>/ (or --out, never replacing a file) and prints
@@ -120,12 +137,29 @@ type deps struct {
 	stdout io.Writer
 	stderr io.Writer
 	ctx    context.Context // stream lifetime; nil means until SIGINT/SIGTERM
+
+	// openBrowser opens a URL in the user's browser; nil disables it
+	// (tests, headless). Used by login --sso.
+	openBrowser func(url string) error
 }
 
 // Run dispatches a command. Returns a process exit code.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	d := deps{store: secrets.SystemStore{}, stdin: stdin, stdout: stdout, stderr: stderr}
+	d := deps{store: secrets.SystemStore{}, stdin: stdin, stdout: stdout, stderr: stderr, openBrowser: openInBrowser}
 	return run(d, args)
+}
+
+// openInBrowser opens a URL with the platform's default browser helper.
+func openInBrowser(url string) error {
+	name := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		name = "open"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, url)
+	cmd.Stderr = io.Discard
+	return cmd.Run()
 }
 
 func run(d deps, args []string) int {
@@ -227,6 +261,18 @@ func (d deps) buildClient(name string) (*mm.Client, string, config.Context, erro
 			return nil, "", config.Context{}, fmt.Errorf("read access token for context %q: %w", ctxName, err)
 		}
 		return mm.New(cc.URL, token, "", ""), ctxName, cc, nil
+	}
+
+	if cc.Auth == config.AuthOAuth {
+		token, err := d.store.Get(secrets.TokenKey(ctxName))
+		if err != nil {
+			return nil, "", config.Context{}, fmt.Errorf("read access token for context %q: %w", ctxName, err)
+		}
+		client := mm.New(cc.URL, token, "", "")
+		// A stored refresh token (confidential clients) transparently
+		// recovers from an expired access token.
+		client.OnUnauthorized = d.refreshHook(ctxName, cc)
+		return client, ctxName, cc, nil
 	}
 
 	password, err := d.store.Get(secrets.PasswordKey(ctxName))

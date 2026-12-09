@@ -23,7 +23,9 @@ import (
 // a session token is cached by the caller (in the keyring) and passed back in.
 // On a 401 the client re-logs-in once using loginID/password, then retries,
 // and reports the fresh token via OnToken. With an empty loginID (access token
-// auth) there is nothing to re-log-in with, so a 401 is returned as is.
+// auth) there is nothing to re-log-in with, so the OnUnauthorized hook (e.g.
+// an OAuth token refresh) is tried once instead; without either a 401 is
+// returned as is.
 type Client struct {
 	baseURL  string
 	http     *http.Client
@@ -33,6 +35,12 @@ type Client struct {
 
 	// OnToken, if set, is called whenever a new session token is obtained.
 	OnToken func(token string)
+
+	// OnUnauthorized, if set, is called once on a 401 when no
+	// loginID/password is available (token-only contexts such as OAuth or
+	// personal access tokens). It returns a replacement token; the request
+	// is then retried once with it.
+	OnUnauthorized func(ctx context.Context) (token string, err error)
 }
 
 // New builds a client. token may be empty (a request will then trigger login).
@@ -121,15 +129,24 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, in, out a
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusUnauthorized && retry && c.loginID != "" {
-		// Cached token likely expired; re-login and retry once.
-		if err := c.Login(ctx); err != nil {
-			return fmt.Errorf("re-login after 401: %w", err)
+	if resp.StatusCode == http.StatusUnauthorized && retry {
+		// Cached token likely expired: re-login with credentials or ask the
+		// OnUnauthorized hook for a fresh token, then retry once.
+		switch {
+		case c.loginID != "":
+			if err := c.Login(ctx); err != nil {
+				return fmt.Errorf("re-login after 401: %w", err)
+			}
+		case c.OnUnauthorized != nil:
+			tok, err := c.OnUnauthorized(ctx)
+			if err != nil {
+				return fmt.Errorf("refresh token after 401: %w", err)
+			}
+			c.token = tok
+		default:
+			return fmt.Errorf("access token rejected (invalid, expired or revoked): %w", decodeAPIError(resp))
 		}
 		return c.doWithRetry(ctx, method, path, in, out, false)
-	}
-	if resp.StatusCode == http.StatusUnauthorized && c.loginID == "" {
-		return fmt.Errorf("access token rejected (invalid, expired or revoked): %w", decodeAPIError(resp))
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return decodeAPIError(resp)
@@ -148,6 +165,19 @@ func (c *Client) doWithRetry(ctx context.Context, method, path string, in, out a
 func IsUnauthorized(err error) bool {
 	var e *apiError
 	return errors.As(err, &e) && e.StatusCode == http.StatusUnauthorized && e.ID != ""
+}
+
+// IsAuthRejected reports a permanent authentication rejection that no retry
+// can fix: a Mattermost 401 or an OAuth token-endpoint error (id
+// "api.oauth.*", e.g. a revoked or expired refresh token). The apiError
+// identity survives fmt.Errorf("%w") wrapping on purpose, so callers such as
+// stream can tell a fatal rejection from a transient disconnect.
+func IsAuthRejected(err error) bool {
+	if IsUnauthorized(err) {
+		return true
+	}
+	var e *apiError
+	return errors.As(err, &e) && strings.HasPrefix(e.ID, "api.oauth.")
 }
 
 func decodeAPIError(resp *http.Response) error {
@@ -259,17 +289,27 @@ func (c *Client) DownloadFile(ctx context.Context, id string, w io.Writer) error
 		if err != nil {
 			return fmt.Errorf("download file %s: %w", id, err)
 		}
-		if resp.StatusCode == http.StatusUnauthorized && retry && c.loginID != "" {
+		if resp.StatusCode == http.StatusUnauthorized && retry {
+			// Decode first: the body carries the Mattermost error id that
+			// IsUnauthorized needs, and closing would discard it.
+			apiErr := decodeAPIError(resp)
 			resp.Body.Close()
-			if err := c.Login(ctx); err != nil {
-				return fmt.Errorf("re-login after 401: %w", err)
+			if c.loginID != "" {
+				if err := c.Login(ctx); err != nil {
+					return fmt.Errorf("re-login after 401: %w", err)
+				}
+			} else if c.OnUnauthorized != nil {
+				tok, err := c.OnUnauthorized(ctx)
+				if err != nil {
+					return fmt.Errorf("refresh token after 401: %w", err)
+				}
+				c.token = tok
+			} else {
+				return fmt.Errorf("access token rejected (invalid, expired or revoked): %w", apiErr)
 			}
 			continue
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized && c.loginID == "" {
-			return fmt.Errorf("access token rejected (invalid, expired or revoked): %w", decodeAPIError(resp))
-		}
 		if resp.StatusCode != http.StatusOK {
 			return decodeAPIError(resp)
 		}
@@ -288,17 +328,26 @@ func (c *Client) UploadFile(ctx context.Context, channelID, path string) (*FileI
 		if err != nil {
 			return nil, err
 		}
-		if resp.StatusCode == http.StatusUnauthorized && retry && c.loginID != "" {
+		if resp.StatusCode == http.StatusUnauthorized && retry {
+			// Decode first so the error keeps the Mattermost id, like doWithRetry.
+			apiErr := decodeAPIError(resp)
 			resp.Body.Close()
-			if err := c.Login(ctx); err != nil {
-				return nil, fmt.Errorf("re-login after 401: %w", err)
+			if c.loginID != "" {
+				if err := c.Login(ctx); err != nil {
+					return nil, fmt.Errorf("re-login after 401: %w", err)
+				}
+			} else if c.OnUnauthorized != nil {
+				tok, err := c.OnUnauthorized(ctx)
+				if err != nil {
+					return nil, fmt.Errorf("refresh token after 401: %w", err)
+				}
+				c.token = tok
+			} else {
+				return nil, fmt.Errorf("access token rejected (invalid, expired or revoked): %w", apiErr)
 			}
 			continue
 		}
 		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusUnauthorized && c.loginID == "" {
-			return nil, fmt.Errorf("access token rejected (invalid, expired or revoked): %w", decodeAPIError(resp))
-		}
 		if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("upload %s: %w", filepath.Base(path), decodeAPIError(resp))
 		}

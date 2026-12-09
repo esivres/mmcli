@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/esivres/mmcli/internal/config"
 	"github.com/esivres/mmcli/internal/secrets"
 )
 
@@ -50,6 +51,13 @@ func newWSServer(t *testing.T) (*wsServer, *httptest.Server) {
 }
 
 func (ws *wsServer) handle(w http.ResponseWriter, r *http.Request) {
+	// The OAuth token endpoint is not bearer-authenticated. Refresh is always
+	// rejected here: these tests prove a rejection is final, not retried.
+	if r.URL.Path == "/oauth/access_token" {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"status_code":400,"id":"api.oauth.get_access_token.expired_refresh_token.app_error","message":"Invalid or expired refresh token"}`))
+		return
+	}
 	tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	ws.mu.Lock()
 	uid, ok := ws.users[tok]
@@ -450,6 +458,54 @@ func TestStreamEditFollowsMentionedPost(t *testing.T) {
 }
 
 func never([]map[string]any) bool { return false }
+
+// A revoked OAuth refresh token is a final auth failure: stream must exit with
+// the error instead of printing "disconnected" until it is killed.
+func TestStreamStopsOnRejectedRefresh(t *testing.T) {
+	oldMin, oldFlush := reconnectMin, flushEvery
+	reconnectMin, flushEvery = 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { reconnectMin, flushEvery = oldMin, oldFlush })
+
+	_, srv := newWSServer(t)
+	store := secrets.NewMemory()
+	d, _, _ := newDeps(t, store, "")
+	// An OAuth context whose access token is expired and whose refresh token
+	// the server rejects: /users/me 401s, then the token endpoint 400s.
+	_ = store.Set(secrets.TokenKey("oauth"), "stale-token")
+	_ = store.Set(secrets.RefreshKey("oauth"), "dead-refresh")
+	_ = store.Set(secrets.OAuthSecretKey("oauth"), "client-secret")
+
+	path, err := config.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Set("oauth", config.Context{URL: srv.URL, LoginID: "alice", Auth: config.AuthOAuth,
+		OAuth: &config.OAuth{ClientID: "cid", Port: 8315, Dynamic: true}})
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	out := &syncBuffer{}
+	d.stdout = out
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d.ctx = ctx
+
+	done := make(chan error, 1)
+	go func() { done <- cmdStream(d, []string{"--context", "oauth"}) }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "refresh token rejected") {
+			t.Fatalf("stream on a rejected refresh = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("stream retried a rejected refresh instead of exiting: %s", sequence(out.lines()))
+	}
+}
 
 // A context rejected before it ever connected is a setup error: stop at once.
 func TestStreamFailsFastOnRejectedToken(t *testing.T) {

@@ -58,3 +58,9 @@ func PasswordKey(ctx string) string { return "password:" + ctx }
 
 // TokenKey is the keyring key holding a context's session token or personal access token.
 func TokenKey(ctx string) string { return "token:" + ctx }
+
+// RefreshKey is the keyring key holding a context's OAuth refresh token.
+func RefreshKey(ctx string) string { return "refresh:" + ctx }
+
+// OAuthSecretKey is the keyring key holding a context's OAuth client secret.
+func OAuthSecretKey(ctx string) string { return "oauth-secret:" + ctx }
