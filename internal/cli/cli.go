@@ -23,6 +23,7 @@ Usage:
   mmcli login   --url URL --login-id ID [--context NAME] [--team TEAM] [--password-stdin] [--use]
   mmcli login   --url URL --token-stdin [--context NAME] [--team TEAM] [--use]
   mmcli login   --sso --url URL [--context NAME] [--team TEAM] [--client-id ID] [--client-secret-stdin] [--port N] [--no-browser] [--use]
+  mmcli login   --sso --desktop --url URL [--context NAME] [--team TEAM] [--sso-service SVC] [--no-browser] [--use]
   mmcli logout  [--context NAME]
   mmcli context list | use NAME | current
   mmcli get     <link|post_id> [--thread] [common]
@@ -73,6 +74,13 @@ login password sources (first non-empty wins):
   ps), or $MMCLI_CLIENT_SECRET, in that priority. logout clears tokens and
   the password but keeps the registration (client id/port/secret), so the
   next login reuses it.
+  login --sso --desktop uses the desktop app's SSO exchange instead of an
+  OAuth application: no client id, callback URL or server admin changes.
+  mmcli prints the SSO URL, the user logs in and pastes the /login/desktop
+  URL from the address bar (it carries a one-time server_token). The context
+  stores a normal session token (auth "session", no refresh): re-login when
+  it expires. --sso-service picks saml/openid/gitlab/google/office365; by
+  default the only method enabled in /api/v4/config/client is used.
   post @user sends a direct message; --team does not apply there. --file
   attaches up to 10 local files (checked before any upload); the message may
   then be empty. Flags go before "--". If an upload fails midway, files
@@ -255,7 +263,7 @@ func (d deps) buildClient(name string) (*mm.Client, string, config.Context, erro
 		}
 	}
 
-	if cc.Auth == config.AuthToken {
+	if cc.Auth == config.AuthToken || cc.Auth == config.AuthSession {
 		token, err := d.store.Get(secrets.TokenKey(ctxName))
 		if err != nil {
 			return nil, "", config.Context{}, fmt.Errorf("read access token for context %q: %w", ctxName, err)

@@ -88,6 +88,36 @@ Console → Integrations → Integration Management). Регистрация п�
   пароль, но оставляет регистрацию приложения (client_id, порт, секрет),
   чтобы следующий `login --sso` переиспользовал её без нового согласия.
 
+### Вход через SSO без OAuth-приложения (login --sso --desktop)
+
+Если включить OAuth provider или добавить callback URL нельзя, mmcli
+использует тот же SSO-обмен, что и desktop-клиент Mattermost. OAuth-приложение,
+`client_id` и callback не нужны: достаточно работающего SSO на сервере.
+
+```sh
+mmcli login --sso --desktop --context work --url https://mm.example.com
+```
+
+mmcli печатает URL входа и открывает браузер. После SSO браузер попадает на
+`https://<host>/login/desktop?...&server_token=...`; скопируйте URL из адресной
+строки и вставьте его в терминал. mmcli обменяет одноразовый `server_token` на
+обычную сессию (`MMAUTHTOKEN`) и сохранит её в keyring. Метод SSO (`openid`,
+`saml`, `gitlab`, `google`, `office365`) определяется по
+`GET /api/v4/config/client`; если методов несколько, укажите `--sso-service`.
+
+Детали:
+
+- `server_token` одноразовый и короткоживущий; вставляйте URL сразу. Не нажимайте
+  «Open Mattermost»: токен в URL предназначен для CLI.
+- Страница может попытаться открыть `mattermost-dev://`; если браузер её
+  заблокировал, URL остаётся в адресной строке. Если браузер ушёл на ошибку,
+  вернитесь назад и скопируйте URL.
+- Токен в URL — секрет: не пересылайте его и очистите историю, если это важно.
+- Контекст получает `auth: "session"`: refresh token нет, сессия живёт как
+  обычная браузерная. По истечении повторите `login --sso --desktop`.
+- `--no-browser` только печатает URL (удобно по SSH); открыть его всё равно надо
+  на машине с браузером, а callback вставить в терминал.
+
 ### Bot account
 
 Бот не может войти по паролю — только по personal access token. Токен

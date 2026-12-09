@@ -27,6 +27,9 @@ func cmdLogin(d deps, args []string) error {
 				return fmt.Errorf("--sso cannot be combined with --%s", f)
 			}
 		}
+		if hasFlag(args, "desktop") {
+			return cmdLoginSSODesktop(d, args)
+		}
 		return cmdLoginSSO(d, args)
 	}
 	fs := flag.NewFlagSet("login", flag.ContinueOnError)

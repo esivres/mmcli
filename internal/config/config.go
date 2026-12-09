@@ -48,6 +48,11 @@ const AuthToken = "token"
 // AuthOAuth marks a context authenticated via OAuth 2.0 (login --sso).
 const AuthOAuth = "oauth"
 
+// AuthSession marks a context authenticated by a Mattermost session token
+// obtained through the desktop SSO token exchange (login --sso --desktop).
+// A session token has no refresh token; re-login when it expires.
+const AuthSession = "session"
+
 // Config is the on-disk document. The file path is kept separately and is not
 // serialized.
 type Config struct {
