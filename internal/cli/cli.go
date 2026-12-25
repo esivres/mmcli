@@ -37,7 +37,7 @@ Usage:
   mmcli reactions list   <link|post_id> [common]
   mmcli channels [--team T] [--since TIME] [--unread] [common]
   mmcli threads [--team T] [--since TIME] [--unread] [--limit N | --all] [common]
-  mmcli stream  [--context NAME]... [--mention] [--dm] [--channel NAME]... [--merge-window 1.5s]
+  mmcli stream  [--context NAME]... [--mention] [--dm] [--channel NAME]... [--merge-window 1.5s] [--typing] [--debounce D] [--label-context NAME]
   mmcli file search <query...> [--ext EXT] [--channel C] [--from USER] [--after D] [--before D] [--limit N | --all] [common]
   mmcli file get  <file_id> [--out DIR] [common]
   mmcli file text <file_id> [--max-bytes N] [--out DIR] [common]
@@ -98,7 +98,14 @@ login password sources (first non-empty wins):
   --merge-window: "contexts" lists who can see (and reply to) it, "mentions"
   whose user is mentioned. Filters are OR-ed (--channel takes the channel URL
   name); none means every post; edits and deletes follow a post this run
-  emitted within 24h. Lines
+  emitted within 24h. --typing adds other users' typing lines
+  {"event":"typing","contexts","user","user_id","channel","channel_type",
+  "channel_id","root_id"}, merged across contexts the same way; your own
+  typing is ignored. --debounce D holds a posted line while its author keeps
+  typing in the same channel or thread (3s quiet, at most D from arrival) and
+  emits status lines at once instead of behind held posts. --label-context
+  NAME takes the merged post's labels from that context; NAME must be one of
+  --context. Lines
   keep arrival order. Status lines:
   {"event":"connected"|"disconnected"|"gap","context","detail"}; a gap means
   events were lost (no resume, or skipped sequence numbers); on a slow
