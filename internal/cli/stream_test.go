@@ -26,6 +26,7 @@ type wsScript struct {
 	noHello  bool // a successful resume: the server sends no hello
 	delay    time.Duration
 	events   []map[string]any
+	gaps     []time.Duration // delay before each event, parallel to events
 	hold     bool
 	deaf     bool // never reads, so pings go unanswered
 	revoke   bool // the token stops working once this connection closes
@@ -40,6 +41,16 @@ type wsServer struct {
 	scripts      map[string][]wsScript
 	conns        map[string]int
 	queries      map[string][]string
+	channelReqs  int
+	userReqs     int
+}
+
+// lookupCounts reports the REST lookups that happen only for labels/filters,
+// not the per-session /users/me call.
+func (ws *wsServer) lookupCounts() (channels, users int) {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	return ws.channelReqs, ws.userReqs
 }
 
 func newWSServer(t *testing.T) (*wsServer, *httptest.Server) {
@@ -71,8 +82,14 @@ func (ws *wsServer) handle(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v4/users/me":
 		fmt.Fprintf(w, `{"id":%q,"username":%q}`, uid, strings.TrimSuffix(uid, "1"))
 	case r.URL.Path == "/api/v4/users/ids":
+		ws.mu.Lock()
+		ws.userReqs++
+		ws.mu.Unlock()
 		_, _ = w.Write([]byte(`[{"id":"alice1","username":"alice"}]`))
 	case strings.HasPrefix(r.URL.Path, "/api/v4/channels/"):
+		ws.mu.Lock()
+		ws.channelReqs++
+		ws.mu.Unlock()
 		time.Sleep(ws.channelDelay)
 		id := strings.TrimPrefix(r.URL.Path, "/api/v4/channels/")
 		fmt.Fprintf(w, `{"id":%q,"name":%q,"type":"O"}`, id, "name-"+id)
@@ -108,7 +125,10 @@ func (ws *wsServer) handle(w http.ResponseWriter, r *http.Request) {
 			send(map[string]any{"event": "hello", "seq": sc.helloSeq, "data": map[string]any{"connection_id": sc.helloID}})
 		}
 		time.Sleep(sc.delay)
-		for _, ev := range sc.events {
+		for i, ev := range sc.events {
+			if i < len(sc.gaps) && sc.gaps[i] > 0 {
+				time.Sleep(sc.gaps[i])
+			}
 			send(ev)
 		}
 		if sc.hold {
@@ -151,6 +171,19 @@ func postedEvent(seq int64, id, channel string, mentions ...string) map[string]a
 	m, _ := json.Marshal(mentions)
 	return map[string]any{"event": "posted", "seq": seq, "data": map[string]any{
 		"post": string(post), "channel_type": "O", "channel_name": "name-" + channel, "mentions": string(m)}}
+}
+
+// postedBy builds a "posted" event by a given author, optionally in a thread.
+func postedBy(seq int64, id, channel, user, root string) map[string]any {
+	post, _ := json.Marshal(map[string]any{"id": id, "user_id": user, "channel_id": channel, "root_id": root, "message": "hi " + id, "create_at": 1, "update_at": 1})
+	return map[string]any{"event": "posted", "seq": seq, "data": map[string]any{
+		"post": string(post), "channel_type": "O", "channel_name": "name-" + channel, "mentions": "[]"}}
+}
+
+// typingWS builds a "typing" websocket event as the server sends it.
+func typingWS(seq int64, user, channel, root string) map[string]any {
+	return map[string]any{"event": "typing", "seq": seq, "data": map[string]any{
+		"user_id": user, "channel_id": channel, "parent_id": root}}
 }
 
 type syncBuffer struct {
@@ -643,5 +676,372 @@ func TestStreamReportsRealCloseCause(t *testing.T) {
 	d := events(lines, "disconnected")
 	if len(d) == 0 || strings.Contains(fmt.Sprint(d[0]["detail"]), "no pong") {
 		t.Fatalf("close cause misreported: %v", d)
+	}
+}
+
+// --typing prints typing lines only when asked and fills in the resolved
+// user and channel; without the flag the stream is unchanged.
+func TestStreamTypingFlag(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		wantTyping bool
+	}{
+		{"with --typing", []string{"--context", "bot", "--typing"}, true},
+		{"default hides typing", []string{"--context", "bot"}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws, srv := newWSServer(t)
+			ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+				typingWS(1, "alice1", "c1", ""), postedEvent(2, "p1", "c1")}}}
+			var firstSeen time.Time
+			lines := runStream(t, srv.URL, []string{"bot"}, tt.args, func(l []map[string]any) bool {
+				if len(posts(l)) == 0 {
+					return false
+				}
+				if firstSeen.IsZero() {
+					firstSeen = time.Now()
+				}
+				return time.Since(firstSeen) > 400*time.Millisecond
+			})
+			ts := events(lines, "typing")
+			if !tt.wantTyping {
+				if len(ts) != 0 {
+					t.Fatalf("typing printed without --typing: %v", ts)
+				}
+				return
+			}
+			if len(ts) != 1 {
+				t.Fatalf("want one typing line, got %v", ts)
+			}
+			l := ts[0]
+			if strs(l["contexts"]) != "bot" || l["user"] != "alice" || l["user_id"] != "alice1" ||
+				l["channel"] != "name-c1" || l["channel_type"] != "O" || l["channel_id"] != "c1" {
+				t.Fatalf("typing line %v", l)
+			}
+			if v, ok := l["root_id"]; !ok || v != "" {
+				t.Fatalf("typing root_id %v (present %v), want empty string", v, ok)
+			}
+		})
+	}
+}
+
+// A user's own typing is ignored, not printed and not left in the way of
+// later events.
+func TestStreamIgnoresOwnTyping(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["work-tok"] = []wsScript{{helloID: "w", hold: true, events: []map[string]any{
+		typingWS(1, "usov1", "c1", ""), postedEvent(2, "p1", "c1")}}}
+	var firstSeen time.Time
+	lines := runStream(t, srv.URL, []string{"work"}, []string{"--context", "work", "--typing"}, func(l []map[string]any) bool {
+		if len(posts(l)) == 0 {
+			return false
+		}
+		if firstSeen.IsZero() {
+			firstSeen = time.Now()
+		}
+		return time.Since(firstSeen) > 400*time.Millisecond
+	})
+	if ts := events(lines, "typing"); len(ts) != 0 {
+		t.Fatalf("own typing was printed: %v", ts)
+	}
+	if _, ok := posts(lines)["p1"]; !ok {
+		t.Fatalf("post after own typing missing: %s", sequence(lines))
+	}
+}
+
+// Copies of one typing event from several contexts merge into one line.
+func TestStreamTypingMergesContexts(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["work-tok"] = []wsScript{{helloID: "w", hold: true, events: []map[string]any{
+		typingWS(1, "alice1", "c1", "t1")}}}
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+		typingWS(1, "alice1", "c1", "t1")}}}
+	var firstSeen time.Time
+	lines := runStream(t, srv.URL, []string{"work", "bot"}, []string{"--context", "work", "--context", "bot", "--typing"},
+		func(l []map[string]any) bool {
+			if len(events(l, "typing")) == 0 {
+				return false
+			}
+			if firstSeen.IsZero() {
+				firstSeen = time.Now()
+			}
+			return time.Since(firstSeen) > 400*time.Millisecond
+		})
+	ts := events(lines, "typing")
+	if len(ts) != 1 {
+		t.Fatalf("want one merged typing line, got %v", ts)
+	}
+	if c := strs(ts[0]["contexts"]); c != "work,bot" {
+		t.Fatalf("typing contexts %q, want work,bot", c)
+	}
+	if ts[0]["root_id"] != "t1" {
+		t.Fatalf("typing root_id %v, want t1", ts[0]["root_id"])
+	}
+}
+
+// Channel filters keep typing lines from channels the post filter rejects.
+func TestStreamTypingFollowsChannelFilter(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+		typingWS(1, "alice1", "c1", ""), typingWS(2, "alice1", "c2", ""), postedEvent(3, "p1", "c2")}}}
+	var firstSeen time.Time
+	lines := runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--typing", "--channel", "name-c2"},
+		func(l []map[string]any) bool {
+			if len(posts(l)) == 0 {
+				return false
+			}
+			if firstSeen.IsZero() {
+				firstSeen = time.Now()
+			}
+			return time.Since(firstSeen) > 400*time.Millisecond
+		})
+	ts := events(lines, "typing")
+	if len(ts) != 1 || ts[0]["channel_id"] != "c2" {
+		t.Fatalf("filtered typing lines %v", ts)
+	}
+}
+
+// A post is held while its author keeps typing in the channel (typing with
+// an empty parent_id matches a post in a thread) and released after the
+// pause, not at the debounce cap.
+func TestStreamDebounceHoldsWhileTyping(t *testing.T) {
+	oldIdle := typingIdle
+	typingIdle = 250 * time.Millisecond
+	t.Cleanup(func() { typingIdle = oldIdle })
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true,
+		events: []map[string]any{
+			typingWS(1, "alice1", "c1", ""),
+			postedBy(2, "p1", "c1", "alice1", "t1"),
+			typingWS(3, "alice1", "c1", ""),
+			typingWS(4, "alice1", "c1", ""),
+		},
+		gaps: []time.Duration{0, 0, 120 * time.Millisecond, 120 * time.Millisecond},
+	}}
+	start := time.Now()
+	lines := runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--debounce", "5s"},
+		func(l []map[string]any) bool { return len(posts(l)) == 1 })
+	elapsed := time.Since(start)
+	if _, ok := posts(lines)["p1"]; !ok {
+		t.Fatalf("post missing: %s", sequence(lines))
+	}
+	// Last typing lands around 240ms and the post should leave ~250ms later.
+	// Without debounce it would leave at the 150ms merge window instead.
+	if elapsed < 380*time.Millisecond {
+		t.Fatalf("post was not held while its author typed: released after %v", elapsed)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("post waited for the debounce cap instead of the pause: %v", elapsed)
+	}
+}
+
+// A post is not held if another user is typing or the author is typing in
+// another thread.
+func TestStreamDebounceNotHeldByUnrelatedTyping(t *testing.T) {
+	oldIdle := typingIdle
+	typingIdle = time.Second
+	t.Cleanup(func() { typingIdle = oldIdle })
+	gaps := []time.Duration{0, 0, 120 * time.Millisecond, 120 * time.Millisecond}
+	for _, tt := range []struct {
+		name   string
+		events []map[string]any
+	}{
+		{"other user", []map[string]any{
+			typingWS(1, "bob1", "c1", ""),
+			postedBy(2, "p1", "c1", "alice1", ""),
+			typingWS(3, "bob1", "c1", ""),
+			typingWS(4, "bob1", "c1", ""),
+		}},
+		{"other thread", []map[string]any{
+			typingWS(1, "alice1", "c1", "t2"),
+			postedBy(2, "p1", "c1", "alice1", "t1"),
+			typingWS(3, "alice1", "c1", "t2"),
+			typingWS(4, "alice1", "c1", "t2"),
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws, srv := newWSServer(t)
+			ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: tt.events, gaps: gaps}}
+			start := time.Now()
+			lines := runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--debounce", "5s"},
+				func(l []map[string]any) bool { return len(posts(l)) == 1 })
+			elapsed := time.Since(start)
+			if _, ok := posts(lines)["p1"]; !ok {
+				t.Fatalf("post missing: %s", sequence(lines))
+			}
+			if elapsed > 700*time.Millisecond {
+				t.Fatalf("post held by unrelated typing: released after %v", elapsed)
+			}
+		})
+	}
+}
+
+// Continuous typing cannot hold a post past --debounce D.
+func TestStreamDebounceCapsWaitAtD(t *testing.T) {
+	oldIdle := typingIdle
+	typingIdle = 2 * time.Second
+	t.Cleanup(func() { typingIdle = oldIdle })
+	events := []map[string]any{
+		typingWS(1, "alice1", "c1", ""),
+		postedEvent(2, "p1", "c1"),
+	}
+	gaps := []time.Duration{0, 0}
+	for i := 0; i < 6; i++ {
+		events = append(events, typingWS(int64(3+i), "alice1", "c1", ""))
+		gaps = append(gaps, 120*time.Millisecond)
+	}
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: events, gaps: gaps}}
+	start := time.Now()
+	lines := runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--debounce", "500ms"},
+		func(l []map[string]any) bool { return len(posts(l)) == 1 })
+	elapsed := time.Since(start)
+	if _, ok := posts(lines)["p1"]; !ok {
+		t.Fatalf("post missing: %s", sequence(lines))
+	}
+	if elapsed < 350*time.Millisecond {
+		t.Fatalf("post was not held at all: released after %v", elapsed)
+	}
+	// Typing continues until ~720ms and the idle timeout is 2s; only D=500ms
+	// can release the post here.
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("post not released at --debounce cap: %v", elapsed)
+	}
+}
+
+// With --debounce, status lines do not wait behind a held post.
+func TestStreamDebounceEmitsStatusImmediately(t *testing.T) {
+	oldIdle := typingIdle
+	typingIdle = 2 * time.Second
+	t.Cleanup(func() { typingIdle = oldIdle })
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", events: []map[string]any{
+		typingWS(1, "alice1", "c1", ""), postedEvent(2, "p1", "c1")}}}
+	start := time.Now()
+	lines := runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--debounce", "5s"},
+		func(l []map[string]any) bool { return len(events(l, "disconnected")) > 0 })
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatalf("disconnect waited behind the held post: %v", elapsed)
+	}
+	seq := sequence(lines)
+	disc := strings.Index(seq, "disconnected")
+	post := strings.Index(seq, "posted:p1")
+	if disc < 0 || post < 0 || disc > post {
+		t.Fatalf("disconnect did not come before the held post: %s", seq)
+	}
+}
+
+// --label-context takes the merged post's labels from the named context, and
+// falls back to the first context otherwise.
+func TestStreamLabelContext(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		args        []string
+		wantChannel string
+	}{
+		{"default first context", []string{"--context", "work", "--context", "bot"}, "from-work"},
+		{"named context", []string{"--context", "work", "--context", "bot", "--label-context", "bot"}, "from-bot"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ws, srv := newWSServer(t)
+			ws.scripts["work-tok"] = []wsScript{{helloID: "w", hold: true,
+				events: []map[string]any{renamedPost(1, "p1", "c1", "from-work")}}}
+			ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true,
+				events: []map[string]any{renamedPost(1, "p1", "c1", "from-bot")}}}
+			lines := runStream(t, srv.URL, []string{"work", "bot"}, tt.args,
+				func(l []map[string]any) bool { return len(posts(l)) == 1 })
+			got := posts(lines)["p1"]
+			if got["channel"] != tt.wantChannel {
+				t.Fatalf("channel label %v, want %s (%s)", got["channel"], tt.wantChannel, sequence(lines))
+			}
+			if c := strs(got["contexts"]); c != "work,bot" {
+				t.Fatalf("contexts %q, want work,bot", c)
+			}
+		})
+	}
+}
+
+// --label-context must name one of the streamed contexts.
+func TestStreamLabelContextUnknown(t *testing.T) {
+	_, srv := newWSServer(t)
+	_, code, stderr := runStreamExit(t, srv.URL, []string{"bot"},
+		[]string{"--context", "bot", "--label-context", "nope"}, never, nil)
+	if code != 1 || !strings.Contains(stderr, `label context "nope"`) {
+		t.Fatalf("unknown label context: exit %d, stderr %q", code, stderr)
+	}
+}
+
+// Typing events are discarded before any REST lookup when neither --typing
+// nor --debounce is on.
+func TestStreamTypingIgnoredWithoutLookups(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+		typingWS(1, "alice1", "c1", "")}}}
+	var firstSeen time.Time
+	runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot"}, func(l []map[string]any) bool {
+		if len(events(l, "connected")) == 0 {
+			return false
+		}
+		if firstSeen.IsZero() {
+			firstSeen = time.Now()
+		}
+		return time.Since(firstSeen) > 400*time.Millisecond
+	})
+	if ch, users := ws.lookupCounts(); ch != 0 || users != 0 {
+		t.Fatalf("typing with flags off made lookups: channels=%d users=%d", ch, users)
+	}
+}
+
+// --debounce needs only the IDs from typing: no labels or filters, so no
+// channel or user lookups either.
+func TestStreamDebounceTypingSkipsLookups(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+		typingWS(1, "alice1", "c1", "")}}}
+	var firstSeen time.Time
+	runStream(t, srv.URL, []string{"bot"}, []string{"--context", "bot", "--debounce", "5s"}, func(l []map[string]any) bool {
+		if len(events(l, "connected")) == 0 {
+			return false
+		}
+		if firstSeen.IsZero() {
+			firstSeen = time.Now()
+		}
+		return time.Since(firstSeen) > 400*time.Millisecond
+	})
+	if ch, users := ws.lookupCounts(); ch != 0 || users != 0 {
+		t.Fatalf("typing with only --debounce made lookups: channels=%d users=%d", ch, users)
+	}
+}
+
+// --label-context chooses the labels of merged typing lines too.
+func TestStreamTypingLabelContext(t *testing.T) {
+	ws, srv := newWSServer(t)
+	ws.scripts["work-tok"] = []wsScript{{helloID: "w", hold: true, events: []map[string]any{
+		renamedPost(1, "p0", "c1", "from-work"), typingWS(2, "alice1", "c1", "")}}}
+	ws.scripts["bot-tok"] = []wsScript{{helloID: "b", hold: true, events: []map[string]any{
+		renamedPost(1, "p0", "c1", "from-bot"), typingWS(2, "alice1", "c1", "")}}}
+	var firstSeen time.Time
+	lines := runStream(t, srv.URL, []string{"work", "bot"},
+		[]string{"--context", "work", "--context", "bot", "--typing", "--label-context", "bot"},
+		func(l []map[string]any) bool {
+			if len(events(l, "typing")) == 0 {
+				return false
+			}
+			if firstSeen.IsZero() {
+				firstSeen = time.Now()
+			}
+			return time.Since(firstSeen) > 400*time.Millisecond
+		})
+	ts := events(lines, "typing")
+	if len(ts) != 1 {
+		t.Fatalf("want one merged typing line, got %v", ts)
+	}
+	if ts[0]["channel"] != "from-bot" {
+		t.Fatalf("typing channel label %v, want from-bot", ts[0]["channel"])
+	}
+	if c := strs(ts[0]["contexts"]); c != "work,bot" {
+		t.Fatalf("typing contexts %q, want work,bot", c)
 	}
 }

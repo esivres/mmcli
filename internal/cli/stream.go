@@ -32,6 +32,9 @@ var (
 	// After a resume that replays nothing the server stays silent; this long
 	// without a hello means the resume held.
 	resumeGrace = 2 * time.Second
+	// A typing notification keeps its author counted as typing for this long;
+	// --debounce holds a post until the author has been quiet this long.
+	typingIdle = 3 * time.Second
 )
 
 const (
@@ -55,19 +58,45 @@ type streamEvent struct {
 	Detail      string `json:"detail,omitempty"`
 }
 
-// sighting is one context's copy of a post event, or a status line when
-// status is set.
+// typingEvent is one JSONL line for a user typing in a channel or thread.
+type typingEvent struct {
+	Event       string   `json:"event"`
+	Contexts    []string `json:"contexts,omitempty"`
+	User        string   `json:"user,omitempty"`
+	UserID      string   `json:"user_id"`
+	Channel     string   `json:"channel,omitempty"`
+	ChannelType string   `json:"channel_type,omitempty"`
+	ChannelID   string   `json:"channel_id"`
+	RootID      string   `json:"root_id"`
+}
+
+// sighting is one context's copy of a post or typing event, or a status line
+// when status is set.
 type sighting struct {
 	context   string
 	key       string
 	postKey   string // server|post id, shared by a post's posted/edited/deleted
+	server    string
+	userID    string
+	channelID string
+	rootID    string
 	matched   bool
 	mentioned bool
 	event     streamEvent
+	typing    *typingEvent // set for a websocket typing event
 	status    bool
 	// fatal ends the source; neverConnected makes it end the whole stream.
 	fatal          error
 	neverConnected bool
+}
+
+// streamOpts are the mergeStream knobs set by cmdStream flags.
+type streamOpts struct {
+	window       time.Duration
+	filtering    bool
+	typing       bool
+	debounce     time.Duration
+	labelContext string
 }
 
 type streamFilter struct {
@@ -102,6 +131,9 @@ func cmdStream(d deps, args []string) error {
 	mention := fs.Bool("mention", false, "only posts mentioning a streamed context's user")
 	dm := fs.Bool("dm", false, "only direct messages")
 	window := fs.Duration("merge-window", 1500*time.Millisecond, "how long to wait for copies of an event from other contexts")
+	typing := fs.Bool("typing", false, "print typing events")
+	debounce := fs.Duration("debounce", 0, "hold a post while its author keeps typing, at most this long")
+	labelContext := fs.String("label-context", "", "context whose labels to use for a merged line")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -131,7 +163,11 @@ func cmdStream(d deps, args []string) error {
 		}
 		order = append(order, ctxName)
 		sources = append(sources, &streamSource{name: ctxName, server: cc.URL, client: client, filter: filter,
+			typing: *typing, debounce: *debounce > 0,
 			channels: map[string]cachedChannel{}, users: map[string]cachedUser{}})
+	}
+	if *labelContext != "" && !slices.Contains(order, *labelContext) {
+		return fmt.Errorf("label context %q not among --context", *labelContext)
 	}
 	sightings := make(chan sighting)
 	var wg sync.WaitGroup
@@ -142,42 +178,108 @@ func cmdStream(d deps, args []string) error {
 			src.run(ctx, sightings)
 		}()
 	}
-	err := mergeStream(ctx, d, order, *window, sightings, len(sources), filter.active())
+	err := mergeStream(ctx, d, order, streamOpts{
+		window: *window, filtering: filter.active(), typing: *typing,
+		debounce: *debounce, labelContext: *labelContext,
+	}, sightings, len(sources))
 	cancel()
 	wg.Wait()
 	return err
 }
 
+// typingThreadKey identifies a typing author in a channel or thread.
+func typingThreadKey(server, userID, channelID, rootID string) string {
+	return server + "|" + userID + "|" + channelID + "|" + rootID
+}
+
 // mergeStream holds every line for window, collecting the contexts that saw a
-// post, then emits in arrival order. Status lines share the queue so they
-// never overtake posts received before them. It is the only stdout writer.
-func mergeStream(ctx context.Context, d deps, order []string, window time.Duration, sightings <-chan sighting, alive int, filtering bool) error {
+// post or typing event, then emits in arrival order. Status lines share the
+// queue so they never overtake posts received before them, except with
+// --debounce: then a held post must not delay them, so they are emitted at
+// once. It is the only stdout writer.
+func mergeStream(ctx context.Context, d deps, order []string, opts streamOpts, sightings <-chan sighting, alive int) error {
 	type pending struct {
-		first  time.Time
-		key    string
-		status *streamEvent
-		copies map[string]sighting
+		first     time.Time
+		key       string
+		event     string
+		typing    bool
+		server    string
+		userID    string
+		channelID string
+		rootID    string
+		status    *streamEvent
+		copies    map[string]sighting
 	}
 	var lastCleanup time.Time
 	var queue []*pending
 	waiting := map[string]*pending{}
 	seen := map[string]time.Time{}
 	emitted := map[string]time.Time{}
+	lastTyping := map[string]time.Time{}
 	tick := time.NewTicker(flushEvery)
 	defer tick.Stop()
 
-	emitPost := func(p *pending, now time.Time) error {
-		var out streamEvent
-		matched := false
-		var postKey string
+	// postMatched reports whether a post will be emitted at all; a filtered
+	// out post must not hold later lines behind it.
+	postMatched := func(p *pending) bool {
+		for _, s := range p.copies {
+			if s.matched {
+				return true
+			}
+		}
+		return false
+	}
+
+	// holdPost reports whether a posted line must stay in the queue: its
+	// author is still typing in the channel or thread, and the debounce cap
+	// has not elapsed since the post arrived.
+	holdPost := func(p *pending, now time.Time) bool {
+		if opts.debounce <= 0 || p.event != "posted" || now.Sub(p.first) >= opts.debounce {
+			return false
+		}
+		if t, ok := lastTyping[typingThreadKey(p.server, p.userID, p.channelID, p.rootID)]; ok && now.Sub(t) <= typingIdle {
+			return true
+		}
+		if p.rootID != "" {
+			// Typing with an empty parent_id is channel-level and matches any
+			// post of the author in that channel.
+			if t, ok := lastTyping[typingThreadKey(p.server, p.userID, p.channelID, "")]; ok && now.Sub(t) <= typingIdle {
+				return true
+			}
+		}
+		return false
+	}
+
+	// labelBase picks the copy whose labels a merged line uses: the
+	// --label-context context if it saw the event, else the first in order.
+	labelBase := func(p *pending) *sighting {
+		var base *sighting
 		for _, name := range order {
 			s, ok := p.copies[name]
 			if !ok {
 				continue
 			}
-			if out.Event == "" {
-				out = s.event // the label is as seen by the first context in order
-				postKey = s.postKey
+			if base == nil || name == opts.labelContext {
+				copy := s
+				base = &copy
+			}
+		}
+		return base
+	}
+
+	emitPost := func(p *pending, now time.Time) error {
+		base := labelBase(p)
+		var out streamEvent
+		var postKey string
+		if base != nil {
+			out = base.event // labels come from this copy
+			postKey = base.postKey
+		}
+		matched := false
+		for _, name := range order {
+			s, ok := p.copies[name]
+			if !ok {
+				continue
 			}
 			out.Contexts = append(out.Contexts, name)
 			if s.mentioned {
@@ -191,15 +293,42 @@ func mergeStream(ctx context.Context, d deps, order []string, window time.Durati
 		if !matched {
 			return nil
 		}
-		if filtering {
+		if opts.filtering {
 			emitted[postKey] = now
 		}
 		return output.Emit(d.stdout, out, false)
 	}
 
+	emitTyping := func(p *pending) error {
+		base := labelBase(p)
+		if base == nil {
+			return nil
+		}
+		out := *base.typing
+		matched := false
+		for _, name := range order {
+			s, ok := p.copies[name]
+			if !ok {
+				continue
+			}
+			out.Contexts = append(out.Contexts, name)
+			matched = matched || s.matched
+		}
+		if !matched {
+			return nil
+		}
+		return output.Emit(d.stdout, out, false)
+	}
+
 	flush := func(now time.Time, all bool) error {
-		for len(queue) > 0 && (all || now.Sub(queue[0].first) >= window) {
+		for len(queue) > 0 {
 			p := queue[0]
+			if !all && now.Sub(p.first) < opts.window {
+				break
+			}
+			if !all && !p.typing && p.status == nil && postMatched(p) && holdPost(p, now) {
+				break
+			}
 			queue = queue[1:]
 			if p.status != nil {
 				if err := output.Emit(d.stdout, *p.status, false); err != nil {
@@ -208,6 +337,12 @@ func mergeStream(ctx context.Context, d deps, order []string, window time.Durati
 				continue
 			}
 			delete(waiting, p.key)
+			if p.typing {
+				if err := emitTyping(p); err != nil {
+					return err
+				}
+				continue
+			}
 			seen[p.key] = now
 			if err := emitPost(p, now); err != nil {
 				return err
@@ -227,6 +362,19 @@ func mergeStream(ctx context.Context, d deps, order []string, window time.Durati
 				delete(emitted, key)
 			}
 		}
+		for key, at := range lastTyping {
+			if now.Sub(at) > typingIdle {
+				delete(lastTyping, key)
+			}
+		}
+		return nil
+	}
+
+	emitStatus := func(now time.Time, ev streamEvent) error {
+		if opts.debounce > 0 {
+			return output.Emit(d.stdout, ev, false)
+		}
+		queue = append(queue, &pending{first: now, status: &ev})
 		return nil
 	}
 
@@ -241,7 +389,9 @@ func mergeStream(ctx context.Context, d deps, order []string, window time.Durati
 					_ = flush(now, true)
 					return fmt.Errorf("context %q: %w", s.context, s.fatal)
 				}
-				queue = append(queue, &pending{first: now, status: &streamEvent{Event: "failed", Context: s.context, Detail: s.fatal.Error()}})
+				if err := emitStatus(now, streamEvent{Event: "failed", Context: s.context, Detail: s.fatal.Error()}); err != nil {
+					return err
+				}
 				if alive--; alive == 0 {
 					if err := flush(now, true); err != nil {
 						return err
@@ -251,16 +401,26 @@ func mergeStream(ctx context.Context, d deps, order []string, window time.Durati
 				continue
 			}
 			if s.status {
-				ev := s.event
-				queue = append(queue, &pending{first: now, status: &ev})
+				if err := emitStatus(now, s.event); err != nil {
+					return err
+				}
 				continue
 			}
-			if _, done := seen[s.key]; done {
+			if s.typing != nil {
+				if opts.debounce > 0 {
+					lastTyping[typingThreadKey(s.server, s.userID, s.channelID, s.rootID)] = now
+				}
+				if !opts.typing {
+					continue
+				}
+			} else if _, done := seen[s.key]; done {
 				continue
 			}
 			p := waiting[s.key]
 			if p == nil {
-				p = &pending{first: now, key: s.key, copies: map[string]sighting{}}
+				p = &pending{first: now, key: s.key, event: s.event.Event, typing: s.typing != nil,
+					server: s.server, userID: s.userID, channelID: s.channelID, rootID: s.rootID,
+					copies: map[string]sighting{}}
 				waiting[s.key] = p
 				queue = append(queue, p)
 			}
@@ -290,6 +450,8 @@ type streamSource struct {
 	server   string
 	client   *mm.Client
 	filter   streamFilter
+	typing   bool // print typing events; needs labels and filters
+	debounce bool // collect typing for post debounce; no rendering needed
 	meID     string
 	channels map[string]cachedChannel
 	users    map[string]cachedUser
@@ -465,9 +627,14 @@ func (s *streamSource) session(ctx context.Context, connID *string, nextSeq *int
 	}
 }
 
-// sighting converts a post event; other events are ignored.
+// sighting converts a post or typing event; other events are ignored.
 func (s *streamSource) sighting(ctx context.Context, ev *mm.WSEvent) (sighting, bool) {
 	switch ev.Event {
+	case "typing":
+		if !s.typing && !s.debounce {
+			return sighting{}, false
+		}
+		return s.typingSighting(ctx, ev)
 	case "posted", "post_edited", "post_deleted":
 	default:
 		return sighting{}, false
@@ -505,10 +672,67 @@ func (s *streamSource) sighting(ctx context.Context, ev *mm.WSEvent) (sighting, 
 		context:   s.name,
 		key:       fmt.Sprintf("%s|%s|%s|%d", s.server, ev.Event, p.ID, p.UpdateAt),
 		postKey:   s.server + "|" + p.ID,
+		server:    s.server,
+		userID:    p.UserID,
+		channelID: p.ChannelID,
+		rootID:    p.RootID,
 		matched:   s.filter.matches(mentioned, channelType, channelName),
 		mentioned: mentioned,
 		event:     streamEvent{Event: ev.Event, RenderedPost: &rendered, ChannelType: channelType},
 	}, true
+}
+
+// typingSighting converts a "typing" event; the caller's own typing is
+// ignored. Labels and channel filters need REST lookups, so they are resolved
+// only when --typing prints the event; --debounce alone needs the raw IDs.
+func (s *streamSource) typingSighting(ctx context.Context, ev *mm.WSEvent) (sighting, bool) {
+	var userID, channelID, parentID string
+	if json.Unmarshal(ev.Data["user_id"], &userID) != nil || json.Unmarshal(ev.Data["channel_id"], &channelID) != nil {
+		return sighting{}, false
+	}
+	_ = json.Unmarshal(ev.Data["parent_id"], &parentID)
+	if userID == "" || channelID == "" || userID == s.meID {
+		return sighting{}, false
+	}
+	te := typingEvent{
+		Event:     "typing",
+		UserID:    userID,
+		ChannelID: channelID,
+		RootID:    parentID,
+	}
+	sg := sighting{
+		context:   s.name,
+		key:       fmt.Sprintf("%s|typing|%s|%s|%s", s.server, userID, channelID, parentID),
+		server:    s.server,
+		userID:    userID,
+		channelID: channelID,
+		rootID:    parentID,
+		typing:    &te,
+	}
+	if !s.typing {
+		return sg, true
+	}
+	var channelType, channelName string
+	ch := s.channel(ctx, channelID)
+	if ch != nil {
+		channelType, channelName = ch.Type, ch.Name
+	}
+	names := s.names(ctx, &mm.Post{UserID: userID, ChannelID: channelID}, ch)
+	user := names.Users[userID]
+	if user == "" {
+		user = userID
+	}
+	sg.matched = s.filter.matches(false, channelType, channelName)
+	sg.typing = &typingEvent{
+		Event:       "typing",
+		User:        user,
+		UserID:      userID,
+		Channel:     names.Channels[channelID],
+		ChannelType: channelType,
+		ChannelID:   channelID,
+		RootID:      parentID,
+	}
+	return sg, true
 }
 
 // channel returns the cached channel, fetching it at most once per lookupRetry.
