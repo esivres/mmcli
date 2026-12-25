@@ -14,6 +14,14 @@ type Post struct {
 	} `json:"metadata"`
 }
 
+// Reaction is a Mattermost post reaction (subset).
+type Reaction struct {
+	UserID    string `json:"user_id"`
+	PostID    string `json:"post_id"`
+	EmojiName string `json:"emoji_name"`
+	CreateAt  int64  `json:"create_at"`
+}
+
 // FileInfo describes an attachment (subset).
 type FileInfo struct {
 	ID        string `json:"id"`

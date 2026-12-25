@@ -34,6 +34,15 @@ type RenderedFile struct {
 	Size int64  `json:"size"`
 }
 
+// RenderedReaction is a reaction as emitted for a post: human time and
+// resolved username instead of raw epoch/ID.
+type RenderedReaction struct {
+	User   string `json:"user"`
+	PostID string `json:"post_id"`
+	Emoji  string `json:"emoji"`
+	Time   string `json:"time"`
+}
+
 // Names maps user IDs to usernames and channel IDs to readable labels.
 type Names struct {
 	Users    map[string]string
@@ -64,6 +73,25 @@ func Posts(pl *mm.PostList, names Names) []RenderedPost {
 // One renders a single post.
 func One(p *mm.Post, names Names) RenderedPost {
 	return render(p, names)
+}
+
+// Reactions flattens reactions in the given order, resolving user IDs via
+// names.
+func Reactions(reactions []mm.Reaction, names Names) []RenderedReaction {
+	out := make([]RenderedReaction, 0, len(reactions))
+	for _, r := range reactions {
+		user := names.Users[r.UserID]
+		if user == "" {
+			user = r.UserID
+		}
+		out = append(out, RenderedReaction{
+			User:   user,
+			PostID: r.PostID,
+			Emoji:  r.EmojiName,
+			Time:   time.UnixMilli(r.CreateAt).Format(time.RFC3339),
+		})
+	}
+	return out
 }
 
 func render(p *mm.Post, names Names) RenderedPost {

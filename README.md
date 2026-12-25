@@ -185,6 +185,23 @@ mmcli post  @username "текст"                   # личное сообще
 mmcli post  @username "сводка" --file digest.md  # с вложением (--file до 10 раз)
 ```
 
+## Реакции
+
+```sh
+mmcli reactions list   <permalink|post_id>             # реакции на посте
+mmcli reactions add    <permalink|post_id> <emoji>...  # добавить (имя без двоеточий)
+mmcli reactions remove <permalink|post_id> <emoji>...  # убрать
+```
+
+`list` выводит массив реакций по времени добавления: `{"user","post_id",
+"emoji","time"}` (username вместо `user_id`, RFC3339 вместо `create_at`).
+`add` печатает массив добавленных реакций, `remove` — `{"status":"ok",
+"post_id","removed"}`. Повторное добавление и удаление отсутствующей реакции —
+ошибка с понятным однострочным сообщением; если в списке несколько emoji и
+один не применился, в ошибке перечислены уже применённые. Имена emoji,
+начинающиеся с `-` (например `-1`), передавайте после `--`:
+`mmcli reactions add <permalink|post_id> -- -1`.
+
 ## Вложения
 
 ```sh

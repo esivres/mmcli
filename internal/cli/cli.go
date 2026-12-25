@@ -32,6 +32,9 @@ Usage:
   mmcli reply   <link|post_id> [message...] [--file PATH]... [common]
   mmcli post    <channel|~channel|@user|link> [message...] [--file PATH]... [--team T] [common]
   mmcli delete  <link|post_id> [common]
+  mmcli reactions add    <link|post_id> <emoji>... [common]
+  mmcli reactions remove <link|post_id> <emoji>... [common]
+  mmcli reactions list   <link|post_id> [common]
   mmcli channels [--team T] [--since TIME] [--unread] [common]
   mmcli threads [--team T] [--since TIME] [--unread] [--limit N | --all] [common]
   mmcli stream  [--context NAME]... [--mention] [--dm] [--channel NAME]... [--merge-window 1.5s]
@@ -40,13 +43,18 @@ Usage:
   mmcli file text <file_id> [--max-bytes N] [--out DIR] [common]
   mmcli version
 
-Common flags (get/thread/search/reply/post/file/channels/threads):
+Common flags (get/thread/search/reply/post/delete/reactions/file/channels/threads):
   --context NAME   use a specific stored context (default: current)
   --pretty         indented JSON output (default: compact JSON)
 
 Notes:
   - References accepted everywhere: https://host/<team>/pl/<id>, a channel URL,
     or a bare 26-char post/ID.
+  - reactions add/remove take one or more emoji names (without colons) and act
+    on a post; list prints {"user","post_id","emoji","time"} oldest first, add
+    prints the added reactions as an array, remove prints
+    {"status":"ok","post_id","removed"}. Emoji names starting with '-', such
+    as -1, go after '--': mmcli reactions add <link|post_id> -- -1.
   - Flags may appear before or after positional args. If a message word starts
     with '-' or matches a flag name, put '--' before the message, e.g.
     mmcli reply <id> -- "-- looks off to me".
@@ -195,6 +203,8 @@ func run(d deps, args []string) int {
 		err = cmdPost(d, args[1:])
 	case "delete":
 		err = cmdDelete(d, args[1:])
+	case "reactions":
+		err = cmdReactions(d, args[1:])
 	case "stream":
 		err = cmdStream(d, args[1:])
 	case "channels":

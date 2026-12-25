@@ -32,6 +32,7 @@ type Client struct {
 	token    string
 	loginID  string
 	password string
+	meID     string // cached caller id, needed by reaction requests
 
 	// OnToken, if set, is called whenever a new session token is obtained.
 	OnToken func(token string)
@@ -254,6 +255,104 @@ func (c *Client) CreatePost(ctx context.Context, channelID, message, rootID stri
 // DeletePost deletes a post by ID.
 func (c *Client) DeletePost(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/api/v4/posts/"+id, nil, nil)
+}
+
+// ErrReactionExists reports that the caller already reacted with the emoji.
+var ErrReactionExists = errors.New("reaction already exists")
+
+// ErrReactionNotFound reports that the caller has no such reaction to remove.
+var ErrReactionNotFound = errors.New("reaction not found")
+
+// AddReaction adds the caller's reaction with emojiName to a post.
+func (c *Client) AddReaction(ctx context.Context, postID, emojiName string) (*Reaction, error) {
+	userID, err := c.currentUserID(ctx)
+	if err != nil {
+		return nil, err
+	}
+	body := map[string]string{
+		"user_id":    userID,
+		"post_id":    postID,
+		"emoji_name": emojiName,
+	}
+	var r Reaction
+	if err := c.do(ctx, http.MethodPost, "/api/v4/reactions", body, &r); err != nil {
+		if isReactionExists(err) {
+			return nil, fmt.Errorf("%w: %s on post %s", ErrReactionExists, emojiName, postID)
+		}
+		return nil, err
+	}
+	return &r, nil
+}
+
+// RemoveReaction removes the caller's reaction with emojiName from a post.
+func (c *Client) RemoveReaction(ctx context.Context, postID, emojiName string) error {
+	userID, err := c.currentUserID(ctx)
+	if err != nil {
+		return err
+	}
+	path := "/api/v4/users/" + url.PathEscape(userID) + "/posts/" + url.PathEscape(postID) +
+		"/reactions/" + url.PathEscape(emojiName)
+	if err := c.do(ctx, http.MethodDelete, path, nil, nil); err != nil {
+		if isReactionNotFound(err) {
+			return fmt.Errorf("%w: %s on post %s", ErrReactionNotFound, emojiName, postID)
+		}
+		return err
+	}
+	return nil
+}
+
+// ListReactions returns the reactions on a post.
+func (c *Client) ListReactions(ctx context.Context, postID string) ([]Reaction, error) {
+	var reactions []Reaction
+	path := "/api/v4/posts/" + url.PathEscape(postID) + "/reactions"
+	if err := c.do(ctx, http.MethodGet, path, nil, &reactions); err != nil {
+		return nil, err
+	}
+	return reactions, nil
+}
+
+// currentUserID resolves and caches the user the current token belongs to.
+func (c *Client) currentUserID(ctx context.Context) (string, error) {
+	if c.meID != "" {
+		return c.meID, nil
+	}
+	me, err := c.Me(ctx)
+	if err != nil {
+		return "", err
+	}
+	c.meID = me.ID
+	return c.meID, nil
+}
+
+// isReactionExists recognizes Mattermost's duplicate-reaction rejection.
+func isReactionExists(err error) bool {
+	var e *apiError
+	if !errors.As(err, &e) {
+		return false
+	}
+	if strings.Contains(e.ID, "unique_reaction") {
+		return true
+	}
+	return e.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(e.Message), "already been added")
+}
+
+// isReactionNotFound recognizes Mattermost's missing-reaction rejection on
+// delete. The id is checked first so unrelated errors keep their own message.
+func isReactionNotFound(err error) bool {
+	var e *apiError
+	if !errors.As(err, &e) {
+		return false
+	}
+	id := strings.ToLower(e.ID)
+	if strings.Contains(id, "reaction") &&
+		(strings.Contains(id, "missing") || strings.Contains(id, "not_found")) {
+		return true
+	}
+	msg := strings.ToLower(e.Message)
+	return strings.Contains(msg, "reaction") &&
+		(strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist") ||
+			strings.Contains(msg, "unable to find") || strings.Contains(msg, "no reaction"))
 }
 
 // SearchFiles runs a file search (names and extracted content) within a team.
